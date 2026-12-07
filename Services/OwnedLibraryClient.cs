@@ -36,10 +36,10 @@ namespace XboxOwnedLibrary.Services
         private const string CollectionsUrl = "https://collections.mp.microsoft.com/v7.0/collections/query";
         private const string CatalogUrl = "https://displaycatalog.mp.microsoft.com/v7.0/products";
         // The collection holds every product kind (movies, DLC, consumables...);
-        // a real account measured 3,258 items. The server ignores productTypes,
-        // so filtering happens here.
+        // large accounts can hold tens of thousands of items. The server ignores
+        // productTypes, so filtering happens here.
         private const int PageSize = 1000;
-        private const int MaxPages = 50;
+        internal const int MaxPages = 500;
         private const int CatalogBatch = 20;
 
         private static readonly ILogger logger = LogManager.GetLogger();
@@ -65,13 +65,13 @@ namespace XboxOwnedLibrary.Services
             return item.licensingRequired == true ? OwnershipKind.Gold : OwnershipKind.Owned;
         }
 
-        private class CollectionsResponse
+        internal class CollectionsResponse
         {
             public List<CollectionItem> items { get; set; }
             public string continuationToken { get; set; }
         }
 
-        public async Task<List<CollectionItem>> GetCollectionAsync(XboxAuth.XstsToken marketplaceToken, string xuid, string market)
+        public Task<List<CollectionItem>> GetCollectionAsync(XboxAuth.XstsToken marketplaceToken, string xuid, string market)
         {
             var body = new Dictionary<string, object>
             {
@@ -91,9 +91,13 @@ namespace XboxOwnedLibrary.Services
                 }
             };
 
-            var items = new List<CollectionItem>();
-            for (var page = 1; page <= MaxPages; page++)
+            return CollectPagesAsync(async (page, continuationToken) =>
             {
+                if (continuationToken != null)
+                {
+                    body["continuationToken"] = continuationToken;
+                }
+
                 using (var req = new HttpRequestMessage(HttpMethod.Post, CollectionsUrl))
                 {
                     req.Headers.TryAddWithoutValidation("Authorization", marketplaceToken.AuthorizationHeader);
@@ -106,23 +110,42 @@ namespace XboxOwnedLibrary.Services
                         throw new Exception($"collections.mp.microsoft.com answered {(int)resp.StatusCode} on page {page}: {text}");
                     }
 
-                    var data = Serialization.FromJson<CollectionsResponse>(text);
-                    if (data?.items == null)
-                    {
-                        throw new Exception($"collections.mp.microsoft.com sent no item list on page {page}.");
-                    }
-
-                    items.AddRange(data.items);
-                    if (string.IsNullOrEmpty(data.continuationToken) || data.items.Count == 0)
-                    {
-                        return items;
-                    }
-
-                    body["continuationToken"] = data.continuationToken;
+                    return Serialization.FromJson<CollectionsResponse>(text);
                 }
+            });
+        }
+
+        internal static async Task<List<CollectionItem>> CollectPagesAsync(
+            Func<int, string, Task<CollectionsResponse>> fetchPage,
+            int maxPages = MaxPages)
+        {
+            var items = new List<CollectionItem>();
+            var seenTokens = new HashSet<string>(StringComparer.Ordinal);
+            string continuationToken = null;
+
+            for (var page = 1; page <= maxPages; page++)
+            {
+                var data = await fetchPage(page, continuationToken).ConfigureAwait(false);
+                if (data?.items == null)
+                {
+                    throw new Exception($"collections.mp.microsoft.com sent no item list on page {page}.");
+                }
+
+                items.AddRange(data.items);
+                if (string.IsNullOrEmpty(data.continuationToken) || data.items.Count == 0)
+                {
+                    return items;
+                }
+
+                if (!seenTokens.Add(data.continuationToken))
+                {
+                    throw new Exception($"collections.mp.microsoft.com repeated a continuation token on page {page}; refusing to loop.");
+                }
+
+                continuationToken = data.continuationToken;
             }
 
-            throw new Exception($"collections.mp.microsoft.com sent more than {MaxPages} pages; refusing to act on a partial list.");
+            throw new Exception($"collections.mp.microsoft.com sent more than {maxPages} pages; refusing to act on a partial list.");
         }
 
         public async Task<Dictionary<string, CatalogProduct>> GetCatalogAsync(IEnumerable<string> productIds, string market, string language)
